@@ -1,0 +1,8 @@
+[
+  {
+    "id": "csb-example-placeholder",
+    "note": "Populate verified direct PDF URLs from https://www.csb.gov/investigations/ before running download_public_corpus.py. No URLs are guessed or pre-hardcoded.",
+    "url": "https://www.csb.gov/investigations/",
+    "filename": "README_SELECT_PDF_URLS.pdf"
+  }
+]

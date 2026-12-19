@@ -1,0 +1,10 @@
+# Optional heavy ML / GPU stack (use in Linux x64 / NVIDIA GPU / Google Colab / Kaggle T4)
+# NOT required for local ARM64 Snapdragon X dev.
+docling>=2.0
+torch>=2.4
+transformers>=4.46
+sentence-transformers>=3.3
+gliner>=0.2.13
+rank-bm25>=0.2.2
+scikit-learn>=1.5
+ragas>=0.2

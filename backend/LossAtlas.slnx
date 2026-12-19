@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/LossAtlas.Domain/LossAtlas.Domain.csproj" />
+    <Project Path="src/LossAtlas.Api/LossAtlas.Api.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/LossAtlas.Tests/LossAtlas.Tests.csproj" />
+  </Folder>
+</Solution>

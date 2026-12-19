@@ -1,0 +1,46 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pfx
+*.key
+*.pem
+
+# .NET
+bin/
+obj/
+*.user
+*.suo
+TestResults/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Node / Web
+node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+
+# Local data, logs, pids & model caches (do NOT commit large PDFs or model weights)
+/data/
+/storage/
+/dist-native/
+/.logs/
+.lossatlas-pids.json
+*.pdf
+!samples/generated/*.pdf
+.hf_cache/
+/models/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

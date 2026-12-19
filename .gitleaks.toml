@@ -1,0 +1,26 @@
+title = "LossAtlas AI Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exclude installed dependency caches, build outputs, and intentional dev/test placeholder strings"
+paths = [
+  '''^\.venv/''',
+  '''/\.venv/''',
+  '''^web/node_modules/''',
+  '''^web/dist/''',
+  '''^dist-native/''',
+  '''^backend/.*/(bin|obj)/''',
+  '''^\.env\.example$''',
+  '''^backend/tests/LossAtlas\.Tests/''',
+  '''(^|[\\/])data[\\/]''',
+  '''(^|[\\/])storage[\\/]''',
+  '''(^|[\\/])\.logs[\\/]''',
+]
+regexes = [
+  '''DEV_ONLY_''',
+  '''UNIT_TEST_SIGNING_KEY''',
+  '''change_me_local_dev_only_2026''',
+  '''ChangeMe!LocalDev2026''',
+]

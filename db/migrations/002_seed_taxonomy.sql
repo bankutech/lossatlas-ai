@@ -1,0 +1,157 @@
+-- LossAtlas AI — Migration 002: Seed Canonical Industrial Loss-Prevention Taxonomy
+-- Domain-neutral public engineering terminology (equipment classes, chemicals w/ CAS, mechanisms, factors, barriers).
+-- Idempotent via ON CONFLICT DO NOTHING.
+
+INSERT INTO canonical_entities (entity_type, canonical_name, external_code, description) VALUES
+-- Equipment classes
+('EQUIPMENT_CLASS', 'Pressure Relief Valve', NULL, 'Safety relief device protecting vessels or piping from overpressure'),
+('EQUIPMENT_CLASS', 'Storage Tank', NULL, 'Atmospheric or pressurized tank holding flammable, combustible, or toxic materials'),
+('EQUIPMENT_CLASS', 'Chemical Reactor', NULL, 'Process vessel where chemical reactions occur'),
+('EQUIPMENT_CLASS', 'Heat Exchanger', NULL, 'Equipment transferring heat between process fluids'),
+('EQUIPMENT_CLASS', 'Pipeline', NULL, 'Pressurized piping or transmission conduit transporting fluids or gases'),
+('EQUIPMENT_CLASS', 'Dust Collector', NULL, 'Filtration/baghouse equipment capturing airborne combustible particulates'),
+('EQUIPMENT_CLASS', 'Compressor', NULL, 'Rotating equipment increasing gas pressure'),
+('EQUIPMENT_CLASS', 'Pump', NULL, 'Rotating equipment moving liquids'),
+('EQUIPMENT_CLASS', 'Furnace / Boiler', NULL, 'Fired heater or steam generation unit'),
+('EQUIPMENT_CLASS', 'Control Valve', NULL, 'Automated modulating valve regulating process flow or pressure'),
+
+-- Common industrial chemicals (with public CAS Registry Numbers)
+('CHEMICAL', 'Ammonia', '7664-41-7', 'Toxic/flammable refrigerant and process chemical'),
+('CHEMICAL', 'Hydrogen', '1333-74-0', 'Highly flammable process gas'),
+('CHEMICAL', 'Hydrofluoric Acid', '7664-39-3', 'Highly corrosive and acutely toxic acid'),
+('CHEMICAL', 'Ethylene Oxide', '75-21-8', 'Flammable, reactive, toxic gas'),
+('CHEMICAL', 'Natural Gas / Methane', '74-82-8', 'Flammable fuel gas'),
+('CHEMICAL', 'Propane / LPG', '74-98-6', 'Liquefied flammable hydrocarbon gas'),
+('CHEMICAL', 'Hydrogen Sulfide', '7783-06-4', 'Toxic and flammable gas'),
+('CHEMICAL', 'Combustible Dust', NULL, 'Finely divided organic or metallic particulates capable of deflagration'),
+('CHEMICAL', 'Chlorine', '7782-50-5', 'Toxic oxidizing gas'),
+('CHEMICAL', 'Ammonium Nitrate', '6484-52-2', 'Oxidizer capable of thermal runaway and detonation'),
+
+-- Failure mechanisms
+('FAILURE_MECHANISM', 'Overpressure', NULL, 'Internal pressure exceeding vessel or piping design rating'),
+('FAILURE_MECHANISM', 'Thermal Runaway', NULL, 'Uncontrolled exothermic reaction causing rapid temperature and pressure rise'),
+('FAILURE_MECHANISM', 'Corrosion / Loss of Containment', NULL, 'Metal degradation causing leak or rupture'),
+('FAILURE_MECHANISM', 'Vapor Cloud Explosion', NULL, 'Delayed ignition of dispersed flammable vapor cloud'),
+('FAILURE_MECHANISM', 'Dust Deflagration', NULL, 'Rapid combustion of suspended combustible dust'),
+('FAILURE_MECHANISM', 'Mechanical Fatigue', NULL, 'Cyclic stress crack propagation leading to fracture'),
+('FAILURE_MECHANISM', 'Pipe Rupture', NULL, 'Loss of structural integrity in pressurized piping'),
+('FAILURE_MECHANISM', 'Pool Fire / Jet Fire', NULL, 'Sustained combustion of liquid pool or pressurized release'),
+
+-- Contributing factors
+('CONTRIBUTING_FACTOR', 'Deferred Maintenance', NULL, 'Delayed or skipped inspection, testing, or repair activities'),
+('CONTRIBUTING_FACTOR', 'Inadequate Management of Change', NULL, 'Process/equipment modification implemented without formal hazard review'),
+('CONTRIBUTING_FACTOR', 'Bypassed Safeguard / Interlock', NULL, 'Safety instrumented system, alarm, or interlock disabled or bypassed'),
+('CONTRIBUTING_FACTOR', 'Inadequate Operating Procedure', NULL, 'Missing, unclear, or outdated written operating procedure'),
+('CONTRIBUTING_FACTOR', 'Housekeeping Deficiency', NULL, 'Accumulation of combustible dust, spills, or ignition hazards'),
+('CONTRIBUTING_FACTOR', 'Alarm Overload / Management Gap', NULL, 'Critical alarms masked, ignored, or improperly prioritized'),
+('CONTRIBUTING_FACTOR', 'Inadequate Hazard Analysis', NULL, 'Missing or incomplete PHA, HAZOP, or Dust Hazard Analysis'),
+('CONTRIBUTING_FACTOR', 'Training / Competency Gap', NULL, 'Insufficient operator/maintenance knowledge of failure modes'),
+('CONTRIBUTING_FACTOR', 'Corrosion Under Insulation', NULL, 'Unmonitored moisture-driven corrosion beneath thermal insulation'),
+('CONTRIBUTING_FACTOR', 'Valve Misalignment / Human Error', NULL, 'Incorrect valve position during startup, shutdown, or isolation'),
+
+-- Barrier types
+('BARRIER_TYPE', 'Automatic Sprinkler / Deluge System', NULL, 'Fixed water-based fire suppression barrier'),
+('BARRIER_TYPE', 'Emergency Shutdown System', NULL, 'Automated isolation/depressurization safeguard (SIS/ESD)'),
+('BARRIER_TYPE', 'Pressure Relief System', NULL, 'PSV, rupture disk, or emergency vent relieving overpressure'),
+('BARRIER_TYPE', 'Gas / Flame Detection', NULL, 'Fixed leak or ignition sensing barrier'),
+('BARRIER_TYPE', 'Explosion Venting / Suppression', NULL, 'Deflagration vents or chemical suppression on dust equipment'),
+('BARRIER_TYPE', 'Mechanical Integrity Inspection', NULL, 'Scheduled NDT, thickness monitoring, and PSV testing'),
+('BARRIER_TYPE', 'Management of Change Review', NULL, 'Formal engineering review gate prior to modification'),
+('BARRIER_TYPE', 'Isolation / LOTO Barrier', NULL, 'Physical energy isolation and lockout/tagout verification'),
+
+-- Preventive action types
+('PREVENTIVE_ACTION_TYPE', 'Install / Upgrade Relief Capacity', NULL, 'Re-size or add emergency pressure relief protection'),
+('PREVENTIVE_ACTION_TYPE', 'Restore Mechanical Integrity Program', NULL, 'Establish risk-based inspection intervals and repair tracking'),
+('PREVENTIVE_ACTION_TYPE', 'Enforce MOC Gate', NULL, 'Mandate engineering sign-off before bypassing or altering safeguards'),
+('PREVENTIVE_ACTION_TYPE', 'Implement Dust Control & DHA', NULL, 'Conduct dust hazard analysis and eliminate fugitive dust accumulation'),
+('PREVENTIVE_ACTION_TYPE', 'Strengthen Alarm & Interlock Governance', NULL, 'Rationalize critical alarms and audit bypass authorization')
+ON CONFLICT (entity_type, canonical_name) DO NOTHING;
+
+-- Seed normalized aliases
+WITH alias_map(entity_type, canonical_name, alias_norm) AS (
+    VALUES
+        ('EQUIPMENT_CLASS', 'Pressure Relief Valve', 'prv'),
+        ('EQUIPMENT_CLASS', 'Pressure Relief Valve', 'psv'),
+        ('EQUIPMENT_CLASS', 'Pressure Relief Valve', 'pressure safety valve'),
+        ('EQUIPMENT_CLASS', 'Pressure Relief Valve', 'relief valve'),
+        ('EQUIPMENT_CLASS', 'Pressure Relief Valve', 'rupture disk'),
+        ('EQUIPMENT_CLASS', 'Storage Tank', 'tank'),
+        ('EQUIPMENT_CLASS', 'Storage Tank', 'atmospheric storage tank'),
+        ('EQUIPMENT_CLASS', 'Chemical Reactor', 'reactor'),
+        ('EQUIPMENT_CLASS', 'Chemical Reactor', 'cstr'),
+        ('EQUIPMENT_CLASS', 'Chemical Reactor', 'autoclave'),
+        ('EQUIPMENT_CLASS', 'Heat Exchanger', 'exchanger'),
+        ('EQUIPMENT_CLASS', 'Heat Exchanger', 'condenser'),
+        ('EQUIPMENT_CLASS', 'Pipeline', 'piping'),
+        ('EQUIPMENT_CLASS', 'Pipeline', 'pipe'),
+        ('EQUIPMENT_CLASS', 'Pipeline', 'transfer line'),
+        ('EQUIPMENT_CLASS', 'Dust Collector', 'baghouse'),
+        ('EQUIPMENT_CLASS', 'Dust Collector', 'cyclone collector'),
+        ('EQUIPMENT_CLASS', 'Furnace / Boiler', 'boiler'),
+        ('EQUIPMENT_CLASS', 'Furnace / Boiler', 'furnace'),
+        ('EQUIPMENT_CLASS', 'Furnace / Boiler', 'fired heater'),
+        ('CHEMICAL', 'Ammonia', 'anhydrous ammonia'),
+        ('CHEMICAL', 'Ammonia', 'nh3'),
+        ('CHEMICAL', 'Hydrogen', 'h2'),
+        ('CHEMICAL', 'Hydrofluoric Acid', 'hf'),
+        ('CHEMICAL', 'Ethylene Oxide', 'eto'),
+        ('CHEMICAL', 'Natural Gas / Methane', 'natural gas'),
+        ('CHEMICAL', 'Natural Gas / Methane', 'methane'),
+        ('CHEMICAL', 'Propane / LPG', 'propane'),
+        ('CHEMICAL', 'Propane / LPG', 'lpg'),
+        ('CHEMICAL', 'Hydrogen Sulfide', 'h2s'),
+        ('CHEMICAL', 'Combustible Dust', 'sugar dust'),
+        ('CHEMICAL', 'Combustible Dust', 'grain dust'),
+        ('CHEMICAL', 'Combustible Dust', 'metal dust'),
+        ('CHEMICAL', 'Combustible Dust', 'polyethylene dust'),
+        ('CHEMICAL', 'Ammonium Nitrate', 'an'),
+        ('FAILURE_MECHANISM', 'Overpressure', 'overpressurization'),
+        ('FAILURE_MECHANISM', 'Overpressure', 'vessel rupture'),
+        ('FAILURE_MECHANISM', 'Thermal Runaway', 'runaway reaction'),
+        ('FAILURE_MECHANISM', 'Thermal Runaway', 'exothermic runaway'),
+        ('FAILURE_MECHANISM', 'Corrosion / Loss of Containment', 'corrosion'),
+        ('FAILURE_MECHANISM', 'Corrosion / Loss of Containment', 'external corrosion'),
+        ('FAILURE_MECHANISM', 'Corrosion / Loss of Containment', 'loss of containment'),
+        ('FAILURE_MECHANISM', 'Vapor Cloud Explosion', 'vce'),
+        ('FAILURE_MECHANISM', 'Dust Deflagration', 'dust explosion'),
+        ('FAILURE_MECHANISM', 'Pipe Rupture', 'pipeline rupture'),
+        ('FAILURE_MECHANISM', 'Pool Fire / Jet Fire', 'pool fire'),
+        ('FAILURE_MECHANISM', 'Pool Fire / Jet Fire', 'jet fire'),
+        ('CONTRIBUTING_FACTOR', 'Deferred Maintenance', 'overdue maintenance'),
+        ('CONTRIBUTING_FACTOR', 'Deferred Maintenance', 'skipped inspection'),
+        ('CONTRIBUTING_FACTOR', 'Deferred Maintenance', 'delayed repair'),
+        ('CONTRIBUTING_FACTOR', 'Inadequate Management of Change', 'moc failure'),
+        ('CONTRIBUTING_FACTOR', 'Inadequate Management of Change', 'missing moc'),
+        ('CONTRIBUTING_FACTOR', 'Inadequate Management of Change', 'management of change'),
+        ('CONTRIBUTING_FACTOR', 'Bypassed Safeguard / Interlock', 'bypassed interlock'),
+        ('CONTRIBUTING_FACTOR', 'Bypassed Safeguard / Interlock', 'disabled interlock'),
+        ('CONTRIBUTING_FACTOR', 'Bypassed Safeguard / Interlock', 'safeguard bypassed'),
+        ('CONTRIBUTING_FACTOR', 'Inadequate Operating Procedure', 'outdated procedure'),
+        ('CONTRIBUTING_FACTOR', 'Inadequate Operating Procedure', 'lack of written procedure'),
+        ('CONTRIBUTING_FACTOR', 'Housekeeping Deficiency', 'poor housekeeping'),
+        ('CONTRIBUTING_FACTOR', 'Housekeeping Deficiency', 'dust accumulation'),
+        ('CONTRIBUTING_FACTOR', 'Alarm Overload / Management Gap', 'alarm management'),
+        ('CONTRIBUTING_FACTOR', 'Alarm Overload / Management Gap', 'ignored alarm'),
+        ('CONTRIBUTING_FACTOR', 'Inadequate Hazard Analysis', 'missing dha'),
+        ('CONTRIBUTING_FACTOR', 'Inadequate Hazard Analysis', 'inadequate pha'),
+        ('CONTRIBUTING_FACTOR', 'Corrosion Under Insulation', 'cui'),
+        ('BARRIER_TYPE', 'Automatic Sprinkler / Deluge System', 'deluge system'),
+        ('BARRIER_TYPE', 'Automatic Sprinkler / Deluge System', 'sprinkler system'),
+        ('BARRIER_TYPE', 'Emergency Shutdown System', 'esd'),
+        ('BARRIER_TYPE', 'Emergency Shutdown System', 'sis'),
+        ('BARRIER_TYPE', 'Emergency Shutdown System', 'safety instrumented system'),
+        ('BARRIER_TYPE', 'Pressure Relief System', 'relief system'),
+        ('BARRIER_TYPE', 'Explosion Venting / Suppression', 'explosion vent'),
+        ('BARRIER_TYPE', 'Explosion Venting / Suppression', 'deflagration venting'),
+        ('BARRIER_TYPE', 'Mechanical Integrity Inspection', 'ndt inspection'),
+        ('BARRIER_TYPE', 'Mechanical Integrity Inspection', 'thickness monitoring'),
+        ('BARRIER_TYPE', 'Management of Change Review', 'moc review'),
+        ('BARRIER_TYPE', 'Isolation / LOTO Barrier', 'lockout/tagout'),
+        ('BARRIER_TYPE', 'Isolation / LOTO Barrier', 'loto')
+)
+INSERT INTO entity_aliases (entity_id, alias_norm, source)
+SELECT e.id, a.alias_norm, 'SEED_TAXONOMY'
+FROM alias_map a
+JOIN canonical_entities e
+  ON e.entity_type = a.entity_type AND e.canonical_name = a.canonical_name
+ON CONFLICT (alias_norm, entity_id) DO NOTHING;
