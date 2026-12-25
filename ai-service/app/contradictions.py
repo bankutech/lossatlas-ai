@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
+from rapidfuzz import fuzz
+
+from app.canonicalization import normalize_label, resolve_canonical_term
 from app.conformal import NliVerifier, verbalize_claim
 from app.schemas import ContradictionCandidate
+
+_ASSET_TAG_RE = re.compile(r"\b([a-z]{1,5}-\d{1,5}[a-z]?)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -18,6 +24,8 @@ class ClaimRecord:
     polarity: str
     numeric_value: float | None = None
     numeric_unit: str | None = None
+    subject_entity_id: str | None = None
+    object_entity_id: str | None = None
 
 
 _UNIT_CONVERSIONS: dict[str, tuple[float, str]] = {
@@ -40,6 +48,59 @@ def _normalize_quantity(value: float, unit: str | None) -> tuple[float, str]:
     return (value, u)
 
 
+def _subject_group_key(c: ClaimRecord) -> str:
+    if c.subject_entity_id:
+        return f"eid:{c.subject_entity_id}"
+    resolved = resolve_canonical_term(c.subject_label)
+    if resolved is not None:
+        return f"tax:{resolved[0]}:{resolved[1].lower()}"
+    tag = _ASSET_TAG_RE.search(c.subject_label)
+    if tag:
+        return f"tag:{tag.group(1).lower()}"
+    return f"lbl:{normalize_label(c.subject_label)}"
+
+
+def _same_object(a: ClaimRecord, b: ClaimRecord) -> bool:
+    if a.object_entity_id and b.object_entity_id and a.object_entity_id == b.object_entity_id:
+        return True
+    na = normalize_label(a.object_label)
+    nb = normalize_label(b.object_label)
+    if na == nb:
+        return True
+    if min(len(na), len(nb)) >= 6 and fuzz.token_set_ratio(na, nb) >= 90.0:
+        return True
+    return False
+
+
+def _cluster_by_subject(claims: list[ClaimRecord]) -> list[list[ClaimRecord]]:
+    groups: list[tuple[str, str, list[ClaimRecord]]] = []
+    by_exact_key: dict[str, int] = {}
+
+    for c in claims:
+        key = _subject_group_key(c)
+        if key in by_exact_key:
+            groups[by_exact_key[key]][2].append(c)
+            continue
+
+        norm_lbl = normalize_label(c.subject_label)
+        matched_idx: int | None = None
+        if len(norm_lbl) >= 5:
+            for idx, (g_key, g_norm, _) in enumerate(groups):
+                if g_key.startswith("eid:") and key.startswith("eid:") and g_key != key:
+                    continue
+                if len(g_norm) >= 5 and fuzz.token_set_ratio(norm_lbl, g_norm) >= 88.0:
+                    matched_idx = idx
+                    break
+
+        if matched_idx is not None:
+            groups[matched_idx][2].append(c)
+        else:
+            by_exact_key[key] = len(groups)
+            groups.append((key, norm_lbl, [c]))
+
+    return [g[2] for g in groups if len(g[2]) >= 2]
+
+
 def detect_contradictions(
     claims: list[ClaimRecord],
     verifier: NliVerifier | None = None,
@@ -48,14 +109,9 @@ def detect_contradictions(
 ) -> list[ContradictionCandidate]:
     results: list[ContradictionCandidate] = []
     seen_pairs: set[tuple[str, str]] = set()
-    by_subject: dict[str, list[ClaimRecord]] = {}
-    for c in claims:
-        by_subject.setdefault(c.subject_label.lower(), []).append(c)
 
-    for group in by_subject.values():
+    for group in _cluster_by_subject(claims):
         n = len(group)
-        if n < 2:
-            continue
         for i in range(n):
             for j in range(i + 1, n):
                 a, b = group[i], group[j]
@@ -70,7 +126,7 @@ def detect_contradictions(
 
                 pred_a = a.predicate.upper()
                 pred_b = b.predicate.upper()
-                same_object = a.object_label.lower() == b.object_label.lower()
+                same_object = _same_object(a, b)
                 same_pred = pred_a == pred_b
                 is_new_version = a.document_id == b.document_id and a.document_version_no != b.document_version_no
 

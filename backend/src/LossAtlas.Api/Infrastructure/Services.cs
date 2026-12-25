@@ -166,6 +166,8 @@ public sealed class MigrationAndSeedService(
     IHostEnvironment env,
     ILogger<MigrationAndSeedService> logger)
 {
+    private const long MigrationAdvisoryLockKey = 72481920451L;
+
     public async Task RunAsync(CancellationToken ct = default)
     {
         var migrationsPath = Path.GetFullPath(config["Migrations:Path"] ?? "../../db/migrations");
@@ -176,38 +178,60 @@ public sealed class MigrationAndSeedService(
         }
 
         await using var conn = await db.OpenAsync(ct);
-        var files = Directory.GetFiles(migrationsPath, "*.sql").OrderBy(f => f, StringComparer.Ordinal).ToList();
+        await conn.ExecuteAsync(new CommandDefinition(
+            "SELECT pg_advisory_lock(@lockKey)",
+            new { lockKey = MigrationAdvisoryLockKey },
+            cancellationToken: ct));
 
-        foreach (var file in files)
+        try
         {
-            var name = Path.GetFileName(file);
-            var alreadyApplied = false;
+            var files = Directory.GetFiles(migrationsPath, "*.sql").OrderBy(f => f, StringComparer.Ordinal).ToList();
+
+            foreach (var file in files)
+            {
+                var name = Path.GetFileName(file);
+                var alreadyApplied = false;
+                try
+                {
+                    alreadyApplied = await conn.ExecuteScalarAsync<int>(
+                        "SELECT count(*) FROM schema_migrations WHERE filename = @name",
+                        new { name }) > 0;
+                }
+                catch (PostgresException ex) when (ex.SqlState == "42P01")
+                {
+                    alreadyApplied = false;
+                }
+
+                if (alreadyApplied) continue;
+
+                var sql = await File.ReadAllTextAsync(file, ct);
+                logger.LogInformation("Applying database migration {Migration}", name);
+                await using var tx = await conn.BeginTransactionAsync(ct);
+                await conn.ExecuteAsync(sql, transaction: tx);
+                await conn.ExecuteAsync(
+                    "INSERT INTO schema_migrations (filename) VALUES (@name) ON CONFLICT DO NOTHING",
+                    new { name }, transaction: tx);
+                await tx.CommitAsync(ct);
+            }
+
+            if (env.IsDevelopment() && config.GetValue<bool>("Seed:DemoUsers"))
+            {
+                await SeedDemoUsersAsync(conn, ct);
+            }
+        }
+        finally
+        {
             try
             {
-                alreadyApplied = await conn.ExecuteScalarAsync<int>(
-                    "SELECT count(*) FROM schema_migrations WHERE filename = @name",
-                    new { name }) > 0;
+                await conn.ExecuteAsync(new CommandDefinition(
+                    "SELECT pg_advisory_unlock(@lockKey)",
+                    new { lockKey = MigrationAdvisoryLockKey },
+                    cancellationToken: CancellationToken.None));
             }
-            catch (PostgresException ex) when (ex.SqlState == "42P01")
+            catch (Exception ex)
             {
-                alreadyApplied = false;
+                logger.LogWarning(ex, "Failed to release migration advisory lock cleanly; closing connection will release it.");
             }
-
-            if (alreadyApplied) continue;
-
-            var sql = await File.ReadAllTextAsync(file, ct);
-            logger.LogInformation("Applying database migration {Migration}", name);
-            await using var tx = await conn.BeginTransactionAsync(ct);
-            await conn.ExecuteAsync(sql, transaction: tx);
-            await conn.ExecuteAsync(
-                "INSERT INTO schema_migrations (filename) VALUES (@name) ON CONFLICT DO NOTHING",
-                new { name }, transaction: tx);
-            await tx.CommitAsync(ct);
-        }
-
-        if (env.IsDevelopment() && config.GetValue<bool>("Seed:DemoUsers"))
-        {
-            await SeedDemoUsersAsync(conn, ct);
         }
     }
 
@@ -327,6 +351,18 @@ public sealed class JwtTokenService(IConfiguration config)
 
 public sealed record EmbedResult(float[] Embedding, string Model);
 
+public sealed record AiReadyStatus(
+    string Status,
+    string? EmbedderModel,
+    int? Dim,
+    bool NeuralReady,
+    bool DegradedFallback,
+    string? ParserBackend,
+    string? ExtractorBackend,
+    string? VerifierBackend,
+    string? VerifierModel,
+    bool OcrAvailable);
+
 public sealed class AiServiceClient(HttpClient http, IConfiguration config, ILogger<AiServiceClient> logger)
 {
     public async Task<EmbedResult?> EmbedTextAsync(string text, CancellationToken ct)
@@ -349,7 +385,7 @@ public sealed class AiServiceClient(HttpClient http, IConfiguration config, ILog
 
                 if ((int)resp.StatusCode is >= 500 and < 600 && attempt == 0)
                 {
-                    await Task.Delay(120, ct);
+                    await Task.Delay(150, ct);
                     continue;
                 }
 
@@ -358,7 +394,7 @@ public sealed class AiServiceClient(HttpClient http, IConfiguration config, ILog
             }
             catch (Exception ex) when (ex is HttpRequestException && attempt == 0)
             {
-                await Task.Delay(120, ct);
+                await Task.Delay(150, ct);
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
             {
@@ -367,5 +403,148 @@ public sealed class AiServiceClient(HttpClient http, IConfiguration config, ILog
             }
         }
         return null;
+    }
+
+    public async Task<AiReadyStatus?> GetHealthAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var resp = await http.GetAsync("/internal/health/ready", ct);
+            if (!resp.IsSuccessStatusCode) return null;
+            using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+            var root = doc.RootElement;
+            static string? GetStr(JsonElement el, string name) =>
+                el.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+            static bool GetBool(JsonElement el, string name) =>
+                el.TryGetProperty(name, out var p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False) && p.GetBoolean();
+            static int? GetInt(JsonElement el, string name) =>
+                el.TryGetProperty(name, out var p) && p.TryGetInt32(out var v) ? v : null;
+
+            return new AiReadyStatus(
+                GetStr(root, "status") ?? "ready",
+                GetStr(root, "embedder_model"),
+                GetInt(root, "dim"),
+                GetBool(root, "neural_ready"),
+                GetBool(root, "degraded_fallback"),
+                GetStr(root, "parser_backend"),
+                GetStr(root, "extractor_backend"),
+                GetStr(root, "verifier_backend"),
+                GetStr(root, "verifier_model"),
+                GetBool(root, "ocr_available"));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            logger.LogDebug(ex, "Unable to query AI readiness endpoint.");
+            return null;
+        }
+    }
+
+    public async Task<(Stream CleanStream, int SanitizedActions)?> SanitizePdfAsync(Stream pdfStream, CancellationToken ct)
+    {
+        try
+        {
+            if (pdfStream.CanSeek) pdfStream.Position = 0;
+            using var content = new StreamContent(pdfStream, 81920);
+            content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/pdf");
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/internal/sanitize-pdf") { Content = content };
+            var token = config["AiService:InternalToken"];
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Add("X-Internal-Token", token);
+
+            using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct);
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            var stripped = 0;
+            if (resp.Headers.TryGetValues("X-Sanitized-Actions", out var vals) &&
+                int.TryParse(vals.FirstOrDefault(), out var parsed))
+            {
+                stripped = parsed;
+            }
+
+            if (stripped == 0)
+            {
+                if (pdfStream.CanSeek) pdfStream.Position = 0;
+                return null;
+            }
+
+            var ms = new MemoryStream();
+            await resp.Content.CopyToAsync(ms, ct);
+            ms.Position = 0;
+            return (ms, stripped);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            logger.LogDebug(ex, "AI PDF sanitization endpoint unreachable; proceeding with validated upload stream.");
+            if (pdfStream.CanSeek) pdfStream.Position = 0;
+            return null;
+        }
+    }
+}
+
+public sealed class OrphanBlobReaperHostedService(
+    DbConnectionFactory db,
+    IBlobStorage storage,
+    IHostEnvironment env,
+    ILogger<OrphanBlobReaperHostedService> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        if (env.IsEnvironment("Testing"))
+            return;
+
+        await Task.Delay(TimeSpan.FromSeconds(45), stoppingToken);
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(30));
+
+        do
+        {
+            try
+            {
+                await SweepOnceAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Orphan blob reaper sweep encountered a transient error.");
+            }
+        } while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+
+    public async Task<int> SweepOnceAsync(CancellationToken ct)
+    {
+        await using var conn = await db.OpenAsync(ct);
+        var orphanKeys = (await conn.QueryAsync<string>(new CommandDefinition(
+            """
+            SELECT ub.blob_key
+            FROM upload_blobs ub
+            WHERE ub.status = 'PENDING'
+              AND ub.created_at < now() - interval '1 hour'
+              AND NOT EXISTS (
+                  SELECT 1 FROM document_versions dv WHERE dv.blob_key = ub.blob_key
+              )
+            LIMIT 100
+            """,
+            cancellationToken: ct))).ToList();
+
+        int deleted = 0;
+        foreach (var key in orphanKeys)
+        {
+            try
+            {
+                await storage.DeleteIfExistsAsync(key, ct);
+                await conn.ExecuteAsync(new CommandDefinition(
+                    "UPDATE upload_blobs SET status = 'DELETED', updated_at = now() WHERE blob_key = @key",
+                    new { key }, cancellationToken: ct));
+                deleted++;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to delete orphan blob key {BlobKey}.", key);
+            }
+        }
+        return deleted;
     }
 }

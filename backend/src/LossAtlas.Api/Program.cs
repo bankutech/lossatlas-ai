@@ -1,6 +1,8 @@
+using System.Globalization;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.RateLimiting;
 using Dapper;
@@ -12,6 +14,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.ResponseCompression;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IdentityModel.Tokens;
 using OpenTelemetry.Trace;
 
@@ -55,6 +58,7 @@ builder.Services.AddOpenTelemetry()
         .AddAspNetCoreInstrumentation()
         .AddHttpClientInstrumentation());
 
+builder.Services.AddMemoryCache();
 builder.Services.AddProblemDetails();
 builder.Services.AddOpenApi();
 builder.Services.AddResponseCompression(options =>
@@ -66,6 +70,30 @@ builder.Services.AddResponseCompression(options =>
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (ctx, ct) =>
+    {
+        ctx.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        int? retryAfterSec = null;
+        if (ctx.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+        {
+            retryAfterSec = Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds));
+            ctx.HttpContext.Response.Headers.RetryAfter = retryAfterSec.Value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        await Results.Problem(
+            statusCode: StatusCodes.Status429TooManyRequests,
+            type: "https://lossatlas.local/errors/rate-limited",
+            title: "Too many requests",
+            detail: retryAfterSec.HasValue
+                ? $"Rate limit exceeded. Retry after {retryAfterSec.Value} seconds."
+                : "Rate limit exceeded. Please retry shortly.",
+            instance: ctx.HttpContext.Request.Path.Value,
+            extensions: new Dictionary<string, object?>
+            {
+                ["retryAfterSeconds"] = retryAfterSec,
+                ["traceId"] = EndpointHelpers.CurrentTraceId()
+            }).ExecuteAsync(ctx.HttpContext);
+    };
     options.AddPolicy("auth", ctx => RateLimitPartition.GetFixedWindowLimiter(
         partitionKey: ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         factory: _ => new FixedWindowRateLimiterOptions
@@ -88,7 +116,8 @@ var isDev = builder.Environment.IsDevelopment();
 var isTest = builder.Environment.IsEnvironment("Testing");
 
 var jwtKey = builder.Configuration["Jwt:SigningKey"];
-if (string.IsNullOrWhiteSpace(jwtKey) || Encoding.UTF8.GetByteCount(jwtKey) < 32)
+if (string.IsNullOrWhiteSpace(jwtKey) || Encoding.UTF8.GetByteCount(jwtKey) < 32 ||
+    (!isDev && !isTest && EndpointHelpers.IsPlaceholderSecret(jwtKey)))
 {
     if (isDev || isTest)
     {
@@ -97,14 +126,22 @@ if (string.IsNullOrWhiteSpace(jwtKey) || Encoding.UTF8.GetByteCount(jwtKey) < 32
     }
     else
     {
-        throw new InvalidOperationException("Jwt:SigningKey must be configured with at least 32 random bytes in production.");
+        throw new InvalidOperationException("Jwt:SigningKey must be configured with at least 32 random non-placeholder bytes in non-development environments.");
     }
 }
 
 var internalToken = builder.Configuration["AiService:InternalToken"];
-if (!isDev && !isTest && (string.IsNullOrWhiteSpace(internalToken) || internalToken.Length < 16))
+if (!isDev && !isTest &&
+    (string.IsNullOrWhiteSpace(internalToken) || internalToken.Length < 16 || EndpointHelpers.IsPlaceholderSecret(internalToken)))
 {
-    throw new InvalidOperationException("AiService:InternalToken (>=16 chars) must be configured in production.");
+    throw new InvalidOperationException("AiService:InternalToken (>=16 random non-placeholder chars) must be configured in non-development environments.");
+}
+
+var ipSalt = builder.Configuration["Security:IpHashSalt"];
+if (!isDev && !isTest &&
+    (string.IsNullOrWhiteSpace(ipSalt) || ipSalt.Length < 16 || EndpointHelpers.IsPlaceholderSecret(ipSalt)))
+{
+    throw new InvalidOperationException("Security:IpHashSalt (>=16 random non-placeholder chars) must be configured in non-development environments.");
 }
 
 var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
@@ -115,7 +152,8 @@ builder.Services.AddCors(options =>
         policy.WithOrigins(allowedOrigins)
               .AllowAnyHeader()
               .AllowAnyMethod()
-              .WithExposedHeaders("ETag", "Location"));
+              .AllowCredentials()
+              .WithExposedHeaders("ETag", "Location", "X-Sanitized-Actions"));
 });
 
 var jwtTokenReader = new JwtSecurityTokenHandler();
@@ -228,6 +266,17 @@ builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationSc
         };
         options.Events = new JwtBearerEvents
         {
+            OnMessageReceived = ctx =>
+            {
+                var authHeader = ctx.Request.Headers.Authorization.FirstOrDefault();
+                if (string.IsNullOrWhiteSpace(authHeader) &&
+                    ctx.Request.Cookies.TryGetValue(EndpointHelpers.AccessCookieName, out var cookieJwt) &&
+                    !string.IsNullOrWhiteSpace(cookieJwt))
+                {
+                    ctx.Token = cookieJwt;
+                }
+                return Task.CompletedTask;
+            },
             OnTokenValidated = async ctx =>
             {
                 var env = ctx.HttpContext.RequestServices.GetRequiredService<IHostEnvironment>();
@@ -242,15 +291,24 @@ builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationSc
                     return;
                 }
 
-                var db = ctx.HttpContext.RequestServices.GetRequiredService<DbConnectionFactory>();
-                await using var conn = await db.OpenAsync(ctx.HttpContext.RequestAborted);
-                var current = await conn.QuerySingleOrDefaultAsync<(bool is_active, int token_version)?>(
-                    new CommandDefinition(
-                        "SELECT is_active, token_version FROM app_users WHERE id = @userId",
-                        new { userId },
-                        cancellationToken: ctx.HttpContext.RequestAborted));
+                var cache = ctx.HttpContext.RequestServices.GetRequiredService<IMemoryCache>();
+                var cacheKey = $"token-state:{userId}";
+                if (!cache.TryGetValue(cacheKey, out CachedTokenUserState? state))
+                {
+                    var db = ctx.HttpContext.RequestServices.GetRequiredService<DbConnectionFactory>();
+                    await using var conn = await db.OpenAsync(ctx.HttpContext.RequestAborted);
+                    var current = await conn.QuerySingleOrDefaultAsync<(bool is_active, int token_version)?>(
+                        new CommandDefinition(
+                            "SELECT is_active, token_version FROM app_users WHERE id = @userId",
+                            new { userId },
+                            cancellationToken: ctx.HttpContext.RequestAborted));
 
-                if (current is null || !current.Value.is_active || current.Value.token_version != tokenVersion)
+                    state = current is null ? null : new CachedTokenUserState(current.Value.is_active, current.Value.token_version);
+                    if (state is not null)
+                        cache.Set(cacheKey, state, TimeSpan.FromSeconds(10));
+                }
+
+                if (state is null || !state.IsActive || state.TokenVersion != tokenVersion)
                 {
                     ctx.Fail("Session has been revoked or account deactivated.");
                 }
@@ -279,12 +337,13 @@ builder.Services.AddSingleton<IBlobStorage>(sp =>
 builder.Services.AddSingleton<MigrationAndSeedService>();
 builder.Services.AddSingleton<AuditService>();
 builder.Services.AddSingleton<JwtTokenService>();
+builder.Services.AddHostedService<OrphanBlobReaperHostedService>();
 
 builder.Services.AddHttpClient<AiServiceClient>((sp, client) =>
 {
     var cfg = sp.GetRequiredService<IConfiguration>();
     client.BaseAddress = new Uri(cfg["AiService:BaseUrl"] ?? "http://localhost:8000");
-    client.Timeout = TimeSpan.FromSeconds(10);
+    client.Timeout = TimeSpan.FromSeconds(30);
 });
 
 var app = builder.Build();
@@ -336,6 +395,38 @@ app.Use(async (ctx, next) =>
 
 app.UseCors();
 app.UseRateLimiter();
+
+app.Use(async (ctx, next) =>
+{
+    var method = ctx.Request.Method;
+    var isMutation = !HttpMethods.IsGet(method) && !HttpMethods.IsHead(method) && !HttpMethods.IsOptions(method);
+    if (isMutation && ctx.Request.Path.StartsWithSegments("/api"))
+    {
+        var path = ctx.Request.Path.Value ?? "";
+        var exempt = path.Equals("/api/v1/auth/login", StringComparison.OrdinalIgnoreCase)
+            || path.Equals("/api/v1/auth/logout", StringComparison.OrdinalIgnoreCase)
+            || path.Equals("/api/v1/auth/accept-invite", StringComparison.OrdinalIgnoreCase);
+
+        var hasBearer = ctx.Request.Headers.Authorization.Any(h => h?.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) == true);
+        if (!exempt && !hasBearer && ctx.Request.Cookies.ContainsKey(EndpointHelpers.AccessCookieName))
+        {
+            var csrfCookie = ctx.Request.Cookies[EndpointHelpers.CsrfCookieName];
+            var csrfHeader = ctx.Request.Headers[EndpointHelpers.CsrfHeaderName].FirstOrDefault();
+            var cookieBytes = Encoding.UTF8.GetBytes(csrfCookie ?? "");
+            var headerBytes = Encoding.UTF8.GetBytes(csrfHeader ?? "");
+            if (cookieBytes.Length == 0 || cookieBytes.Length != headerBytes.Length ||
+                !CryptographicOperations.FixedTimeEquals(cookieBytes, headerBytes))
+            {
+                await EndpointHelpers.Problem(403, "csrf-invalid", "CSRF validation failed",
+                    "Missing or mismatched X-CSRF-Token header for cookie-authenticated request.", ctx)
+                    .ExecuteAsync(ctx);
+                return;
+            }
+        }
+    }
+    await next();
+});
+
 app.UseAuthentication();
 app.UseAuthorization();
 
@@ -351,13 +442,15 @@ if (Directory.Exists(Path.Combine(app.Environment.ContentRootPath, "wwwroot")))
 }
 
 app.MapGet("/health/live", () => Results.Ok(new { status = "alive", utc = DateTimeOffset.UtcNow }));
-app.MapGet("/health/ready", async (DbConnectionFactory db, ILoggerFactory loggers, CancellationToken ct) =>
+app.MapGet("/health/ready", async (DbConnectionFactory db, AiServiceClient ai, ILoggerFactory loggers, CancellationToken ct) =>
 {
     try
     {
         await using var conn = await db.OpenAsync(ct);
         await conn.ExecuteScalarAsync<int>("SELECT 1");
-        return Results.Ok(new { status = "ready", database = "ok" });
+        var aiHealth = await ai.GetHealthAsync(ct);
+        var aiState = aiHealth is null ? "unavailable" : (aiHealth.DegradedFallback ? "degraded" : "ready");
+        return Results.Ok(new { status = "ready", database = "ok", aiService = aiState });
     }
     catch (Exception ex)
     {
@@ -388,4 +481,5 @@ if (!isTest)
 
 app.Run();
 
+internal sealed record CachedTokenUserState(bool IsActive, int TokenVersion);
 public partial class Program { }

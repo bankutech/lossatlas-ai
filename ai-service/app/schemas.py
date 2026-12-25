@@ -87,6 +87,10 @@ class VerifiedClaim(AlignedClaim):
     verification_status: Literal["AI_PROPOSED_HIGH", "NEEDS_REVIEW", "ABSTAINED"]
 
 
+class PermanentIngestionError(ValueError):
+    """Terminal ingestion defect (e.g., encrypted, corrupt, missing blob, page cap) ineligible for retry."""
+
+
 class ContradictionCandidate(BaseModel):
     claim_a_id: str
     claim_b_id: str

@@ -8,9 +8,10 @@ from typing import Any
 import structlog
 
 from app.config import settings
-from app.db import claim_next_job, fail_job, heartbeat_job, persist_pipeline_output
+from app.db import claim_next_job, fail_job, heartbeat_job, persist_pipeline_output, update_job_progress
 from app.db_conn import open_pg_connection
 from app.pipeline import run_ingestion_pipeline
+from app.schemas import PermanentIngestionError
 from app.storage import open_pdf_for_processing
 
 log = structlog.get_logger()
@@ -66,6 +67,16 @@ def _persist_job_failure(conn: Any, job: Any, code: str, detail: str, permanent:
         return fresh
 
 
+def _classify_exception(exc: Exception) -> tuple[str, str, bool]:
+    if isinstance(exc, PermanentIngestionError):
+        msg = str(exc)
+        code = msg.split(":", 1)[0] if ":" in msg else "PERMANENT_VALIDATION_ERROR"
+        return code, msg, True
+    if isinstance(exc, ValueError):
+        return "TRANSIENT_VALUE_ERROR", f"{type(exc).__name__}: {exc}", False
+    return "TRANSIENT_ERROR", f"{type(exc).__name__}: {exc}", False
+
+
 def run_worker_loop() -> None:
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
@@ -91,23 +102,32 @@ def run_worker_loop() -> None:
                 time.sleep(settings.poll_interval_seconds)
                 continue
 
-            log.info("job_claimed", job_id=job.job_id, doc_ver=job.document_version_id, attempt=job.attempt_count, worker_id=job.worker_id, trace_id=job.trace_id)
+            owner_id = job.worker_id or settings.worker_id
+            log.info("job_claimed", job_id=job.job_id, doc_ver=job.document_version_id, attempt=job.attempt_count, worker_id=owner_id, trace_id=job.trace_id)
             stop_hb = threading.Event()
-            hb_thread = threading.Thread(target=_run_heartbeat, args=(stop_hb, job.job_id, job.worker_id or settings.worker_id, job.attempt_count), daemon=True)
+            hb_thread = threading.Thread(target=_run_heartbeat, args=(stop_hb, job.job_id, owner_id, job.attempt_count), daemon=True)
             hb_thread.start()
             try:
+                def report_stage(stage: str, pct: int) -> None:
+                    update_job_progress(conn, job.job_id, owner_id, job.attempt_count, stage, pct)
+
                 with open_pdf_for_processing(job.blob_key) as pdf_path:
-                    output = run_ingestion_pipeline(pdf_path, fallback_title=job.title, cfg=settings)
+                    output = run_ingestion_pipeline(
+                        pdf_path,
+                        fallback_title=job.title,
+                        cfg=settings,
+                        progress_callback=report_stage,
+                    )
+                    report_stage("PERSISTING", 95)
                     summary = persist_pipeline_output(conn, job, output, settings)
                 log.info("job_succeeded", job_id=job.job_id, trace_id=job.trace_id, **summary)
-            except ValueError as ve:
-                msg = str(ve)
-                code = msg.split(":", 1)[0] if ":" in msg else "VALIDATION_ERROR"
-                conn = _persist_job_failure(conn, job, code, msg, permanent=True)
-                log.warning("job_failed_permanent", job_id=job.job_id, error_code=code, detail=msg)
             except Exception as exc:
-                conn = _persist_job_failure(conn, job, "TRANSIENT_ERROR", f"{type(exc).__name__}: {exc}", permanent=False)
-                log.exception("job_failed_retryable", job_id=job.job_id)
+                code, msg, permanent = _classify_exception(exc)
+                conn = _persist_job_failure(conn, job, code, msg, permanent=permanent)
+                if permanent:
+                    log.warning("job_failed_permanent", job_id=job.job_id, error_code=code, detail=msg)
+                else:
+                    log.exception("job_failed_retryable", job_id=job.job_id, error_code=code)
             finally:
                 stop_hb.set()
                 hb_thread.join(timeout=2.0)

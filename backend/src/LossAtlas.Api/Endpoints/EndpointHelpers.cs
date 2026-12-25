@@ -1,14 +1,37 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Dapper;
 using LossAtlas.Domain;
+using Npgsql;
 
 namespace LossAtlas.Api.Endpoints;
 
 internal static class EndpointHelpers
 {
+    public const string AccessCookieName = "lossatlas_access";
+    public const string CsrfCookieName = "lossatlas_csrf";
+    public const string CsrfHeaderName = "X-CSRF-Token";
+
+    public static readonly string[] ValidAgenciesList =
+        ["CSB", "NTSB", "OSHA", "PHMSA", "EPA_RMP", "ARIA", "SYNTHETIC_DEMO", "OTHER"];
+
+    public static readonly string[] ValidStagesList =
+        ["PRELIMINARY", "UPDATE", "FINAL", "CASE_STUDY", "BULLETIN", "OTHER"];
+
+    private static readonly string[] PlaceholderMarkers =
+        ["dev_only", "change_me", "replace_in_prod", "replace_with"];
+
+    public static bool IsPlaceholderSecret(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return true;
+        var lowered = value.Trim().ToLowerInvariant();
+        return PlaceholderMarkers.Any(m => lowered.Contains(m, StringComparison.Ordinal));
+    }
+
     public static Guid GetUserId(ClaimsPrincipal user) =>
         Guid.Parse(user.FindFirstValue(ClaimTypes.NameIdentifier) ?? throw new UnauthorizedAccessException("Missing user ID claim."));
 
@@ -41,6 +64,14 @@ internal static class EndpointHelpers
         DateTimeOffset dto => dto,
         DateTime dt => new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc)),
         _ => throw new InvalidCastException($"Cannot convert {raw.GetType()} to DateTimeOffset.")
+    };
+
+    public static DateTimeOffset? ToNullableDateTimeOffset(object? raw) => raw switch
+    {
+        null or DBNull => null,
+        DateTimeOffset dto => dto,
+        DateTime dt => new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc)),
+        _ => null
     };
 
     public static object? ParseJsonOrNull(string? json)
@@ -88,4 +119,76 @@ internal static class EndpointHelpers
         }
         return idx == arr.Length ? arr : arr[..idx];
     }
+
+    public static void IssueSessionCookies(HttpContext ctx, string jwt, DateTimeOffset expiresAt)
+    {
+        var secure = ctx.Request.IsHttps;
+        ctx.Response.Cookies.Append(AccessCookieName, jwt, new CookieOptions
+        {
+            HttpOnly = true,
+            Secure = secure,
+            SameSite = SameSiteMode.Lax,
+            Expires = expiresAt,
+            Path = "/",
+            IsEssential = true
+        });
+        var csrfToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(24));
+        ctx.Response.Cookies.Append(CsrfCookieName, csrfToken, new CookieOptions
+        {
+            HttpOnly = false,
+            Secure = secure,
+            SameSite = SameSiteMode.Lax,
+            Expires = expiresAt,
+            Path = "/",
+            IsEssential = true
+        });
+    }
+
+    public static void ClearSessionCookies(HttpContext ctx)
+    {
+        ctx.Response.Cookies.Delete(AccessCookieName, new CookieOptions { Path = "/" });
+        ctx.Response.Cookies.Delete(CsrfCookieName, new CookieOptions { Path = "/" });
+    }
+
+    public static string Sha256Hex(string raw)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(raw));
+        return Convert.ToHexStringLower(hash);
+    }
+
+    public static async Task<(int StatusCode, string ResponseJson)?> TryGetIdempotentResponseAsync(
+        NpgsqlConnection conn, string? key, string endpoint, Guid userId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return null;
+        var row = await conn.QuerySingleOrDefaultAsync<IdemStoredRow>(new CommandDefinition(
+            """
+            SELECT status_code, response_json::text AS response_json
+            FROM api_idempotency
+            WHERE idempotency_key = @key AND endpoint = @endpoint AND actor_user_id = @userId
+            """,
+            new { key = key.Trim(), endpoint, userId },
+            cancellationToken: ct));
+        return row is null ? null : (row.status_code, row.response_json);
+    }
+
+    public static async Task SaveIdempotentResponseAsync(
+        NpgsqlConnection conn, NpgsqlTransaction? tx, string? key, string endpoint, Guid userId, int statusCode, object payload, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return;
+        var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        await conn.ExecuteAsync(new CommandDefinition(
+            """
+            INSERT INTO api_idempotency (idempotency_key, endpoint, actor_user_id, status_code, response_json)
+            VALUES (@key, @endpoint, @userId, @statusCode, CAST(@json AS jsonb))
+            ON CONFLICT (idempotency_key, endpoint, actor_user_id) DO NOTHING
+            """,
+            new { key = key.Trim(), endpoint, userId, statusCode, json },
+            tx,
+            cancellationToken: ct));
+    }
+
+    public static IResult ReplayJsonResult(int statusCode, string rawJson) =>
+        Results.Text(rawJson, "application/json; charset=utf-8", Encoding.UTF8, statusCode);
+
+    private sealed record IdemStoredRow(int status_code, string response_json);
 }

@@ -194,9 +194,124 @@ public class ApiSecurityTests(LossAtlasApiFactory factory) : IClassFixture<LossA
         var vResp = await viewer.PostAsJsonAsync("/api/v1/checklists", new { title = "Test", items = Array.Empty<object>() });
         Assert.Equal(HttpStatusCode.Forbidden, vResp.StatusCode);
 
+        var pResp = await viewer.PatchAsJsonAsync("/api/v1/checklists/00000000-0000-0000-0000-000000000001", new { title = "Test", items = Array.Empty<object>() });
+        Assert.Equal(HttpStatusCode.Forbidden, pResp.StatusCode);
+
         using var eng = factory.CreateClient();
         eng.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", factory.MintToken(Roles.Engineer));
         var eResp = await eng.PostAsJsonAsync("/api/v1/checklists/00000000-0000-0000-0000-000000000001/approve", new { rationale = "Looks valid" });
         Assert.Equal(HttpStatusCode.Forbidden, eResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task AuthConfig_IsPublicAndExposesAgenciesWithoutDevHintsOutsideDevelopment()
+    {
+        using var client = factory.CreateClient();
+        var resp = await client.GetAsync("/api/v1/auth/config");
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        var body = await resp.Content.ReadAsStringAsync();
+        Assert.Contains("EPA_RMP", body);
+        Assert.Contains("ARIA", body);
+        Assert.Contains("\"showDevSeedHint\":false", body);
+    }
+
+    [Fact]
+    public async Task NewGovernanceAndBatchEndpoints_EnforceRbacAndValidation()
+    {
+        using var engClient = factory.CreateClient();
+        engClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", factory.MintToken(Roles.Engineer));
+
+        var batchForbidden = await engClient.PostAsJsonAsync("/api/v1/claims/batch-decision", new
+        {
+            items = new[] { new { claimId = Guid.NewGuid(), expectedRowVersion = 1 } },
+            decision = "APPROVE",
+            rationale = "Verified batch."
+        });
+        Assert.Equal(HttpStatusCode.Forbidden, batchForbidden.StatusCode);
+
+        var exportForbidden = await engClient.GetAsync("/api/v1/audit/export?format=csv");
+        Assert.Equal(HttpStatusCode.Forbidden, exportForbidden.StatusCode);
+
+        var inviteForbidden = await engClient.PostAsJsonAsync("/api/v1/admin/users/invite", new
+        {
+            email = "new@lossatlas.local",
+            displayName = "New User",
+            role = "VIEWER"
+        });
+        Assert.Equal(HttpStatusCode.Forbidden, inviteForbidden.StatusCode);
+
+        using var revClient = factory.CreateClient();
+        revClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", factory.MintToken(Roles.Reviewer));
+        var badBatch = await revClient.PostAsJsonAsync("/api/v1/claims/batch-decision", new
+        {
+            items = Array.Empty<object>(),
+            decision = "APPROVE",
+            rationale = "Verified batch."
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, badBatch.StatusCode);
+
+        var badDateSearch = await revClient.PostAsJsonAsync("/api/v1/search/similar", new
+        {
+            queryText = "overpressure",
+            filters = new { dateFrom = "2025-05-01", dateTo = "2024-01-01" }
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, badDateSearch.StatusCode);
+    }
+
+    [Fact]
+    public async Task AuthRateLimiter_EmitsProblemDetailsAndRetryAfterOn429()
+    {
+        using var isolated = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
+        {
+            b.UseEnvironment("Testing");
+            b.ConfigureAppConfiguration((_, cfg) =>
+            {
+                cfg.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Jwt:SigningKey"] = LossAtlasApiFactory.TestSigningKey,
+                    ["Jwt:Issuer"] = "https://lossatlas.local",
+                    ["Jwt:Audience"] = "lossatlas-api",
+                    ["AiService:InternalToken"] = "test-internal-token-123456"
+                });
+            });
+        });
+
+        using var client = isolated.CreateClient();
+        HttpResponseMessage? throttled = null;
+        for (int i = 0; i < 25; i++)
+        {
+            var resp = await client.PostAsJsonAsync("/api/v1/auth/login", new { email = "", password = "" });
+            if (resp.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                throttled = resp;
+                break;
+            }
+        }
+
+        Assert.NotNull(throttled);
+        Assert.Equal("application/problem+json", throttled!.Content.Headers.ContentType?.MediaType);
+        Assert.True(throttled.Headers.Contains("Retry-After"));
+        var text = await throttled.Content.ReadAsStringAsync();
+        Assert.Contains("rate-limited", text);
+    }
+
+    [Fact]
+    public void ProductionStartup_RejectsPlaceholderSecrets()
+    {
+        using var prodFactory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
+        {
+            b.UseEnvironment("Production");
+            b.ConfigureAppConfiguration((_, cfg) =>
+            {
+                cfg.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Jwt:SigningKey"] = "DEV_ONLY_REPLACE_WITH_AT_LEAST_32_RANDOM_BYTES_KEY_2026",
+                    ["AiService:InternalToken"] = "DEV_ONLY_INTERNAL_TOKEN_REPLACE_IN_PROD_2026",
+                    ["Security:IpHashSalt"] = "DEV_ONLY_IP_SALT_REPLACE_IN_PROD_2026"
+                });
+            });
+        });
+
+        Assert.Throws<InvalidOperationException>(() => prodFactory.CreateClient());
     }
 }

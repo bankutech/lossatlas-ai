@@ -174,3 +174,48 @@ def test_worker_persist_job_failure_reconnects(monkeypatch):
     new_conn = worker_mod._persist_job_failure("stale-conn", job, "TRANSIENT_ERROR", "boom", permanent=False)
     assert new_conn == "fresh-conn"
     assert calls == ["stale-conn:TRANSIENT_ERROR:False", "fresh-conn:TRANSIENT_ERROR:False"]
+
+
+def test_worker_exception_classification_distinguishes_permanent_vs_retryable():
+    import app.worker as worker_mod
+    from app.schemas import PermanentIngestionError
+
+    code_p, _, is_perm_p = worker_mod._classify_exception(PermanentIngestionError("PDF_ENCRYPTED: Locked"))
+    assert code_p == "PDF_ENCRYPTED"
+    assert is_perm_p is True
+
+    code_v, _, is_perm_v = worker_mod._classify_exception(ValueError("Unexpected LLM JSON shape"))
+    assert code_v == "TRANSIENT_VALUE_ERROR"
+    assert is_perm_v is False
+
+
+def test_sanitize_pdf_and_redact_pii():
+    import pymupdf as fitz
+    from app.parsing import redact_pii, sanitize_pdf_active_content
+
+    redacted = redact_pii("Operator jane.doe@plant.example (Badge ID: EMP-4421, tel 713-555-0199) called supervisor.")
+    assert "[REDACTED_EMAIL]" in redacted
+    assert "[REDACTED_ID]" in redacted
+    assert "[REDACTED_PHONE]" in redacted
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Safe plant report content.")
+    doc.xref_set_key(doc.pdf_catalog(), "OpenAction", "<< /S /JavaScript /JS (app.alert('xss')) >>")
+    raw = doc.tobytes()
+    doc.close()
+
+    clean_bytes, stripped = sanitize_pdf_active_content(raw)
+    assert stripped >= 1
+    assert b"/JavaScript" not in clean_bytes
+
+
+def test_contradictions_matches_asset_tag_and_canonical_aliases():
+    claims = [
+        ClaimRecord("a", "inc-alias", "d1", 1, "Tank T-101", "MEASURED_QUANTITY", "500 lb", "AFFIRMED", 500.0, "lb"),
+        ClaimRecord("b", "inc-alias", "d2", 1, "T-101 Atmospheric Storage Tank", "MEASURED_QUANTITY", "1500 lb", "AFFIRMED", 1500.0, "lb"),
+    ]
+    found = detect_contradictions(claims)
+    assert len(found) == 1
+    assert found[0].conflict_type == "NUMERIC_MISMATCH"
+

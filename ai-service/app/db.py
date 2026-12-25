@@ -102,6 +102,8 @@ def claim_next_job(conn: Any, worker_id: str, lease_seconds: int) -> ClaimedJob 
                     attempt_count = attempt_count + 1,
                     lease_expires_at = now() + (%s || ' seconds')::interval,
                     heartbeat_at = now(),
+                    progress_stage = 'CLAIMED',
+                    progress_pct = 10,
                     updated_at = now()
                 WHERE id = %s
                 """,
@@ -240,9 +242,24 @@ def persist_pipeline_output(
                 WHERE c.extraction_run_id = er.id
                   AND er.document_version_id = %s
                   AND c.verification_status IN ('AI_PROPOSED_HIGH', 'NEEDS_REVIEW', 'ABSTAINED')
+                RETURNING c.id
                 """,
                 (job.document_version_id,),
             )
+            superseded_ids = [str(r[0]) for r in cur.fetchall()]
+            if superseded_ids:
+                cur.execute(
+                    """
+                    UPDATE contradictions
+                    SET resolution_status = 'AUTO_CLOSED_SUPERSEDED',
+                        resolution_note = COALESCE(resolution_note, 'Automatically closed when referenced claim was superseded by reprocessing.'),
+                        resolved_at = now(),
+                        row_version = row_version + 1
+                    WHERE resolution_status = 'OPEN'
+                      AND (claim_a_id = ANY(%s::uuid[]) OR claim_b_id = ANY(%s::uuid[]))
+                    """,
+                    (superseded_ids, superseded_ids),
+                )
             cur.execute(
                 """
                 UPDATE graph_edges ge
@@ -407,11 +424,13 @@ def persist_pipeline_output(
                 """
                 SELECT c.id, c.incident_id, dv.document_id, dv.version_no,
                        c.subject_label, c.predicate, c.object_label, c.polarity,
-                       c.numeric_value, c.numeric_unit
+                       c.numeric_value, c.numeric_unit,
+                       c.subject_entity_id, c.object_entity_id
                 FROM extracted_claims c
                 JOIN extraction_runs r ON r.id = c.extraction_run_id
                 JOIN document_versions dv ON dv.id = r.document_version_id
-                WHERE c.incident_id = %s AND c.verification_status <> 'ABSTAINED'
+                WHERE c.incident_id = %s AND c.verification_status NOT IN ('ABSTAINED', 'REJECTED', 'SUPERSEDED')
+                ORDER BY c.created_at DESC
                 LIMIT 200
                 """,
                 (incident_id,),
@@ -421,6 +440,8 @@ def persist_pipeline_output(
                     claim_id=str(r[0]), incident_id=str(r[1]), document_id=str(r[2]),
                     document_version_no=int(r[3]), subject_label=r[4], predicate=r[5],
                     object_label=r[6], polarity=r[7], numeric_value=r[8], numeric_unit=r[9],
+                    subject_entity_id=str(r[10]) if r[10] else None,
+                    object_entity_id=str(r[11]) if r[11] else None,
                 )
                 for r in cur.fetchall()
             ]
@@ -445,7 +466,8 @@ def persist_pipeline_output(
             cur.execute(
                 """
                 UPDATE ingestion_jobs
-                SET status = 'SUCCEEDED', updated_at = now(), lease_expires_at = NULL
+                SET status = 'SUCCEEDED', progress_stage = 'SUCCEEDED', progress_pct = 100,
+                    updated_at = now(), lease_expires_at = NULL
                 WHERE id = %s AND worker_id = %s AND attempt_count = %s AND status = 'RUNNING'
                 """,
                 (job.job_id, owner_id, job.attempt_count),
@@ -497,6 +519,33 @@ def persist_pipeline_output(
             }
         finally:
             cur.close()
+
+
+def update_job_progress(
+    conn: Any,
+    job_id: str,
+    worker_id: str,
+    attempt_count: int,
+    stage: str,
+    pct: int,
+) -> bool:
+    try:
+        with transaction(conn):
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    """
+                    UPDATE ingestion_jobs
+                    SET progress_stage = %s, progress_pct = %s, updated_at = now()
+                    WHERE id = %s AND worker_id = %s AND attempt_count = %s AND status = 'RUNNING'
+                    """,
+                    (stage[:48], max(0, min(100, int(pct))), job_id, worker_id, attempt_count),
+                )
+                return cur.rowcount == 1
+            finally:
+                cur.close()
+    except Exception:
+        return False
 
 
 def heartbeat_job(

@@ -5,6 +5,20 @@ export interface UserProfile {
   email: string;
   displayName: string;
   role: Role;
+  mustChangePassword?: boolean;
+}
+
+export interface AuthConfig {
+  authMode: string;
+  localEnabled: boolean;
+  entraEnabled: boolean;
+  entraTenantId?: string | null;
+  entraClientId?: string | null;
+  showDevSeedHint: boolean;
+  maxUploadBytes: number;
+  maxPdfPages: number;
+  validAgencies: string[];
+  validStages: string[];
 }
 
 export interface Bbox {
@@ -18,75 +32,147 @@ export interface Bbox {
 }
 
 export interface Citation {
-  document_id?: string;
-  document_version_id: string;
-  page_no: number;
-  quote_verbatim: string;
+  documentId?: string | null;
+  documentVersionId: string;
+  pageNo: number;
+  quoteVerbatim: string;
+  charStart?: number | null;
+  charEnd?: number | null;
   bbox?: Bbox | null;
-  char_start?: number;
-  char_end?: number;
 }
 
 export interface DocumentRow {
   id: string;
-  source_agency: string;
-  external_ref_id?: string;
+  sourceAgency: string;
+  externalRefId?: string | null;
   title: string;
-  license_tag: string;
-  created_at: string;
-  version_count: number;
-  latest_version_id?: string;
-  latest_version_no?: number;
-  latest_stage?: string;
-  latest_page_count?: number;
-  latest_ocr_applied?: boolean;
-  latest_job_id?: string;
-  latest_job_status?: string;
-  latest_job_error?: string;
+  licenseTag: string;
+  createdAt: string;
+  versionCount: number;
+  latestVersionId?: string | null;
+  latestVersionNo?: number | null;
+  latestStage?: string | null;
+  latestPageCount?: number | null;
+  latestOcrApplied?: boolean | null;
+  latestSha256Hex?: string | null;
+  latestJobId?: string | null;
+  latestJobStatus?: string | null;
+  latestJobError?: string | null;
+  latestJobErrorDetail?: string | null;
+  latestJobProgressStage?: string | null;
+  latestJobProgressPct?: number | null;
+  incidentId?: string | null;
+}
+
+export interface JobStatus {
+  id: string;
+  documentVersionId: string;
+  status: string;
+  attemptCount: number;
+  maxAttempts: number;
+  workerId?: string | null;
+  leaseExpiresAt?: string | null;
+  nextRunAt?: string | null;
+  heartbeatAt?: string | null;
+  progressStage?: string | null;
+  progressPct: number;
+  errorCode?: string | null;
+  errorDetail?: string | null;
+  traceId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  incidentId?: string | null;
 }
 
 export interface IncidentRow {
   id: string;
   title: string;
-  incident_date?: string;
-  country_code?: string;
-  industry_naics?: string;
-  facility_type?: string;
-  summary_text?: string;
-  fatalities_count?: number;
-  injuries_count?: number;
-  verification_status: string;
-  primary_doc_ver_id?: string;
-  document_id?: string;
-  source_agency?: string;
-  license_tag?: string;
-  verified_claims_count?: number;
-  proposed_claims_count?: number;
-  open_contradictions_count?: number;
-  row_version: number;
+  incidentDate?: string | null;
+  countryCode?: string | null;
+  industryNaics?: string | null;
+  facilityType?: string | null;
+  summaryText?: string | null;
+  fatalitiesCount?: number | null;
+  injuriesCount?: number | null;
+  verificationStatus: string;
+  primaryDocVerId?: string | null;
+  documentId?: string | null;
+  sourceAgency?: string | null;
+  licenseTag?: string | null;
+  embeddingModel?: string | null;
+  verifiedClaimsCount: number;
+  proposedClaimsCount: number;
+  openContradictionsCount: number;
+  rowVersion: number;
+  createdAt: string;
+}
+
+export interface IncidentDetail extends IncidentRow {
+  documentTitle?: string | null;
+  pageCount?: number | null;
+  versionNo?: number | null;
+  docStage?: string | null;
+  isOcrApplied?: boolean | null;
+  updatedAt: string;
 }
 
 export interface ClaimItem {
   id: string;
-  incident_id?: string;
-  incident_title?: string;
-  source_agency?: string;
-  claim_kind: string;
-  subject_label: string;
+  incidentId?: string | null;
+  incidentTitle?: string | null;
+  sourceAgency?: string | null;
+  claimKind: string;
+  subjectLabel: string;
   predicate: string;
-  object_label: string;
+  objectLabel: string;
   polarity: string;
-  numeric_value?: number | null;
-  numeric_unit?: string | null;
-  span_match_score: number;
-  nli_entail_prob?: number | null;
-  nli_contra_prob?: number | null;
-  nonconformity_score?: number | null;
-  conformal_band: string;
-  verification_status: string;
-  row_version: number;
-  etag?: string;
+  numericValue?: number | null;
+  numericUnit?: string | null;
+  eventTimeIso?: string | null;
+  spanMatchScore: number;
+  nliEntailProb?: number | null;
+  nliContraProb?: number | null;
+  nonconformityScore?: number | null;
+  conformalBand: string;
+  verificationStatus: string;
+  rowVersion: number;
+  etag?: string | null;
+  createdAt?: string | null;
+  citationCount: number;
   citation?: Citation | null;
+}
+
+export interface ProvenanceSpan {
+  id: string;
+  claimId: string;
+  documentVersionId: string;
+  blockId: string;
+  pageNo: number;
+  charStart: number;
+  charEnd: number;
+  quoteVerbatim: string;
+  bbox?: Bbox | null;
+}
+
+export interface ReviewDecisionHistory {
+  id: string;
+  claimId: string;
+  reviewerId: string;
+  decision: string;
+  previousStatus: string;
+  newStatus: string;
+  editedPayload?: Record<string, unknown> | null;
+  rationale: string;
+  createdAt: string;
+  reviewerName: string;
+}
+
+export interface ClaimProvenanceResponse {
+  claim: ClaimItem;
+  documentId?: string | null;
+  extractionRun?: Record<string, unknown> | null;
+  evidenceSpans: ProvenanceSpan[];
+  decisions: ReviewDecisionHistory[];
 }
 
 export interface GraphNode {
@@ -97,14 +183,14 @@ export interface GraphNode {
 
 export interface GraphEdge {
   id: string;
-  claim_id: string;
+  claimId: string;
   source: string;
   target: string;
   relation: string;
   weight: number;
   status: string;
-  page_no?: number;
-  quote?: string;
+  pageNo?: number | null;
+  quote?: string | null;
 }
 
 export interface MotifCitationRef {
@@ -116,9 +202,9 @@ export interface MotifCitationRef {
 
 export interface SharedMotif {
   motif: string;
-  queryClaimId?: string;
+  queryClaimId?: string | null;
   queryCitation?: MotifCitationRef | null;
-  matchClaimId?: string;
+  matchClaimId?: string | null;
   matchCitation?: MotifCitationRef | null;
 }
 
@@ -137,75 +223,128 @@ export interface SimilarIncidentResult {
   keyDifferences: string[];
 }
 
+export interface SearchSimilarResponse {
+  queryMode: string;
+  epistemicNotice: string;
+  latencyMs: number;
+  embedderModel: string;
+  results: SimilarIncidentResult[];
+  embeddingSpaceWarning?: string | null;
+}
+
 export interface ContradictionRow {
   id: string;
-  conflict_type: string;
-  rule_score?: number | null;
-  nli_contra_score?: number | null;
+  conflictType: string;
+  ruleScore?: number | null;
+  nliContraScore?: number | null;
   severity: 'LOW' | 'MEDIUM' | 'HIGH';
-  resolution_status: string;
-  resolution_note?: string | null;
-  row_version: number;
-  a_subject: string;
-  a_predicate: string;
-  a_object: string;
-  a_polarity: string;
-  a_page?: number;
-  a_quote?: string;
-  a_incident: string;
-  b_subject: string;
-  b_predicate: string;
-  b_object: string;
-  b_polarity: string;
-  b_page?: number;
-  b_quote?: string;
-  b_incident: string;
+  resolutionStatus: string;
+  resolutionNote?: string | null;
+  rowVersion: number;
+  createdAt: string;
+  claimAId: string;
+  claimAIncidentId: string;
+  aSubject: string;
+  aPredicate: string;
+  aObject: string;
+  aPolarity: string;
+  aNum?: number | null;
+  aUnit?: string | null;
+  aPage?: number | null;
+  aQuote?: string | null;
+  aIncident: string;
+  claimBId: string;
+  claimBIncidentId: string;
+  bSubject: string;
+  bPredicate: string;
+  bObject: string;
+  bPolarity: string;
+  bNum?: number | null;
+  bUnit?: string | null;
+  bPage?: number | null;
+  bQuote?: string | null;
+  bIncident: string;
+}
+
+export interface InsightsSummary {
+  documentsCount: number;
+  incidentsCount: number;
+  verifiedClaimsCount: number;
+  needsReviewClaimsCount: number;
+  proposedHighClaimsCount: number;
+  abstainedClaimsCount: number;
+  openContradictionsCount: number;
+  activeJobsCount: number;
+  failedPermanentJobsCount: number;
+}
+
+export interface PatternItem {
+  canonicalName: string;
+  entityType: string;
+  verifiedIncidentCount: number;
+  proposedIncidentCount: number;
+}
+
+export interface SystemStatus {
+  apiStatus: string;
+  databaseStatus: string;
+  aiServiceReachable: boolean;
+  neuralReady: boolean;
+  degradedFallback: boolean;
+  embedderModel?: string | null;
+  verifierModel?: string | null;
+  ocrAvailable: boolean;
+  failedPermanentJobsCount: number;
+  openContradictionsCount: number;
+  mismatchedEmbedderDocsCount: number;
 }
 
 export interface AuditRow {
   id: number;
-  occurred_at: string;
-  actor_email?: string;
-  actor_role?: string;
+  occurredAt: string;
+  actorUserId?: string | null;
+  actorEmail?: string | null;
+  actorRole?: string | null;
   action: string;
-  entity_type: string;
-  entity_id: string;
-  before_json?: string | null;
-  after_json?: string | null;
-  trace_id?: string | null;
+  entityType: string;
+  entityId: string;
+  beforeJson?: string | null;
+  afterJson?: string | null;
+  traceId?: string | null;
 }
 
 export interface ChecklistSummary {
   id: string;
   title: string;
-  target_context?: string | null;
+  targetContext?: string | null;
   status: string;
-  created_at: string;
-  approved_at?: string | null;
-  item_count: number;
+  createdAt: string;
+  approvedAt?: string | null;
+  itemCount: number;
 }
 
 export interface ChecklistItemDetail {
   id: string;
-  source_claim_id: string;
-  item_text: string;
-  sort_order: number;
-  source_claim_status: string;
-  subject_label: string;
+  sourceClaimId: string;
+  itemText: string;
+  sortOrder: number;
+  sourceClaimStatus: string;
+  subjectLabel: string;
   predicate: string;
-  object_label: string;
-  page_no?: number | null;
-  quote_verbatim?: string | null;
+  objectLabel: string;
+  pageNo?: number | null;
+  quoteVerbatim?: string | null;
 }
 
 export interface AdminUserRow {
   id: string;
   email: string;
-  display_name: string;
+  displayName: string;
   role: Role;
-  is_active: boolean;
-  external_sub?: string | null;
-  failed_login_attempts?: number;
-  locked_until?: string | null;
-  created_at: string;
+  isActive: boolean;
+  externalSub?: string | null;
+  failedLoginAttempts: number;
+  lockedUntil?: string | null;
+  mustChangePassword: boolean;
+  createdAt: string;
 }

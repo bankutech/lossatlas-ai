@@ -22,6 +22,9 @@ public static class SearchEndpoints
             if (!req.QueryIncidentId.HasValue && string.IsNullOrWhiteSpace(req.QueryText))
                 return EndpointHelpers.Problem(400, "invalid-query", "Query required", "Provide either queryIncidentId or queryText.", ctx);
 
+            if (req.Filters?.DateFrom is { } df && req.Filters?.DateTo is { } dt && df > dt)
+                return EndpointHelpers.Problem(400, "invalid-date-range", "Invalid date filter", "dateFrom must be earlier than or equal to dateTo.", ctx);
+
             var sw = Stopwatch.StartNew();
             var topK = Math.Clamp(req.TopK, 1, 25);
             await using var conn = await db.OpenAsync(ct);
@@ -57,10 +60,19 @@ public static class SearchEndpoints
                 }
             }
 
+            var agencies = req.Filters?.Agencies is { Length: > 0 }
+                ? req.Filters.Agencies.Where(a => !string.IsNullOrWhiteSpace(a)).Select(a => a.Trim().ToUpperInvariant()).ToArray()
+                : null;
+            if (agencies is { Length: 0 }) agencies = null;
+            var naicsFilter = string.IsNullOrWhiteSpace(req.Filters?.IndustryNaics) ? null : req.Filters.IndustryNaics.Trim();
+            var excludeSameNaics = req.Filters?.ExcludeSameNaics ?? false;
+            DateTime? dateFromDt = req.Filters?.DateFrom?.ToDateTime(TimeOnly.MinValue);
+            DateTime? dateToDt = req.Filters?.DateTo?.ToDateTime(TimeOnly.MinValue);
+
             var lexRanks = new Dictionary<Guid, (int Rank, double Score)>();
             if (!string.IsNullOrWhiteSpace(queryText))
             {
-                var lexRows = await conn.QueryAsync<RankRow>(
+                var lexRows = await conn.QueryAsync<RankRow>(new CommandDefinition(
                     """
                     SELECT i.id, ts_rank_cd(i.summary_tsv, plainto_tsquery('english', @q))::double precision AS score
                     FROM incidents i
@@ -69,10 +81,25 @@ public static class SearchEndpoints
                     WHERE i.summary_tsv @@ plainto_tsquery('english', @q)
                       AND (d.id IS NULL OR d.deleted_at IS NULL)
                       AND (CAST(@excludeId AS uuid) IS NULL OR i.id <> CAST(@excludeId AS uuid))
+                      AND (CAST(@agencies AS text[]) IS NULL OR d.source_agency = ANY(CAST(@agencies AS text[])))
+                      AND (CAST(@naics AS text) IS NULL OR i.industry_naics = CAST(@naics AS text))
+                      AND (NOT @excludeSameNaics OR CAST(@queryNaics AS text) IS NULL OR i.industry_naics IS DISTINCT FROM CAST(@queryNaics AS text))
+                      AND (CAST(@dateFrom AS date) IS NULL OR i.incident_date >= CAST(@dateFrom AS date))
+                      AND (CAST(@dateTo AS date) IS NULL OR i.incident_date <= CAST(@dateTo AS date))
                     ORDER BY score DESC
                     LIMIT 50
                     """,
-                    new { q = queryText, excludeId = req.QueryIncidentId });
+                    new
+                    {
+                        q = queryText,
+                        excludeId = req.QueryIncidentId,
+                        agencies,
+                        naics = naicsFilter,
+                        excludeSameNaics,
+                        queryNaics,
+                        dateFrom = dateFromDt,
+                        dateTo = dateToDt
+                    }, cancellationToken: ct));
                 int r = 1;
                 foreach (var row in lexRows) lexRanks[row.id] = (r++, row.score);
             }
@@ -81,7 +108,7 @@ public static class SearchEndpoints
             if (queryVec is not null)
             {
                 var vecLiteral = EndpointHelpers.ToPgVectorLiteral(queryVec);
-                var denseRows = await conn.QueryAsync<RankRow>(
+                var denseRows = await conn.QueryAsync<RankRow>(new CommandDefinition(
                     """
                     SELECT i.id, (1.0 - (i.summary_embedding <=> CAST(@vec AS vector)))::double precision AS score
                     FROM incidents i
@@ -90,10 +117,25 @@ public static class SearchEndpoints
                     WHERE i.summary_embedding IS NOT NULL
                       AND (d.id IS NULL OR d.deleted_at IS NULL)
                       AND (CAST(@excludeId AS uuid) IS NULL OR i.id <> CAST(@excludeId AS uuid))
+                      AND (CAST(@agencies AS text[]) IS NULL OR d.source_agency = ANY(CAST(@agencies AS text[])))
+                      AND (CAST(@naics AS text) IS NULL OR i.industry_naics = CAST(@naics AS text))
+                      AND (NOT @excludeSameNaics OR CAST(@queryNaics AS text) IS NULL OR i.industry_naics IS DISTINCT FROM CAST(@queryNaics AS text))
+                      AND (CAST(@dateFrom AS date) IS NULL OR i.incident_date >= CAST(@dateFrom AS date))
+                      AND (CAST(@dateTo AS date) IS NULL OR i.incident_date <= CAST(@dateTo AS date))
                     ORDER BY i.summary_embedding <=> CAST(@vec AS vector)
                     LIMIT 50
                     """,
-                    new { vec = vecLiteral, excludeId = req.QueryIncidentId });
+                    new
+                    {
+                        vec = vecLiteral,
+                        excludeId = req.QueryIncidentId,
+                        agencies,
+                        naics = naicsFilter,
+                        excludeSameNaics,
+                        queryNaics,
+                        dateFrom = dateFromDt,
+                        dateTo = dateToDt
+                    }, cancellationToken: ct));
                 int r = 1;
                 foreach (var row in denseRows) denseRanks[row.id] = (r++, row.score);
             }
@@ -130,10 +172,9 @@ public static class SearchEndpoints
             pooledIds.UnionWith(denseRanks.Keys);
             pooledIds.UnionWith(graphMatchedIds);
 
-            var agencies = req.Filters?.Agencies is { Length: > 0 } ? req.Filters.Agencies.Select(a => a.ToUpperInvariant()).ToArray() : null;
             var allIncidents = (await conn.QueryAsync<IncMetaRow>(new CommandDefinition(
                 """
-                SELECT i.id, i.title, i.industry_naics, i.verification_status, d.source_agency
+                SELECT i.id, i.title, i.industry_naics, i.verification_status, d.source_agency, i.embedding_model
                 FROM incidents i
                 LEFT JOIN document_versions dv ON dv.id = i.primary_doc_ver_id
                 LEFT JOIN documents d ON d.id = dv.document_id
@@ -143,6 +184,8 @@ public static class SearchEndpoints
                   AND (CAST(@agencies AS text[]) IS NULL OR d.source_agency = ANY(CAST(@agencies AS text[])))
                   AND (CAST(@naics AS text) IS NULL OR i.industry_naics = CAST(@naics AS text))
                   AND (NOT @excludeSameNaics OR CAST(@queryNaics AS text) IS NULL OR i.industry_naics IS DISTINCT FROM CAST(@queryNaics AS text))
+                  AND (CAST(@dateFrom AS date) IS NULL OR i.incident_date >= CAST(@dateFrom AS date))
+                  AND (CAST(@dateTo AS date) IS NULL OR i.incident_date <= CAST(@dateTo AS date))
                 ORDER BY i.created_at DESC
                 LIMIT 200
                 """,
@@ -151,9 +194,11 @@ public static class SearchEndpoints
                     excludeId = req.QueryIncidentId,
                     pooledIds = pooledIds.ToArray(),
                     agencies,
-                    naics = string.IsNullOrWhiteSpace(req.Filters?.IndustryNaics) ? null : req.Filters.IndustryNaics.Trim(),
-                    excludeSameNaics = req.Filters?.ExcludeSameNaics ?? false,
-                    queryNaics
+                    naics = naicsFilter,
+                    excludeSameNaics,
+                    queryNaics,
+                    dateFrom = dateFromDt,
+                    dateTo = dateToDt
                 }, cancellationToken: ct))).ToDictionary(x => x.id);
 
             var targetIds = allIncidents.Keys.ToArray();
@@ -209,6 +254,24 @@ public static class SearchEndpoints
                 .GroupBy(m => new CausalMotifKey(m.src_entity_id, m.relation_type, m.dst_entity_id))
                 .ToDictionary(g => g.Key, g => g.First());
 
+            var distinctModels = allIncidents.Values
+                .Select(m => m.embedding_model)
+                .Where(m => !string.IsNullOrWhiteSpace(m))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            string? embeddingSpaceWarning = null;
+            if (distinctModels.Count > 1 ||
+                (distinctModels.Count == 1 && queryVec is not null && !embedderModel.Equals("precomputed", StringComparison.OrdinalIgnoreCase) &&
+                 !distinctModels[0]!.Equals(embedderModel, StringComparison.OrdinalIgnoreCase)))
+            {
+                embeddingSpaceWarning = $"Indexed corpus contains mixed or mismatched vector models ({string.Join(", ", distinctModels)} vs query '{embedderModel}'). Queue corpus re-embedding in Admin for uniform cosine scoring.";
+            }
+            else if (embedderModel.StartsWith("lexical-hash-fallback", StringComparison.OrdinalIgnoreCase))
+            {
+                embeddingSpaceWarning = $"Dense vectors currently use CPU lexical-hash fallback ({embedderModel}); configure BAAI/bge-small-en-v1.5 for neural semantic recall.";
+            }
+
             var results = fused.Select(f =>
             {
                 var meta = allIncidents[f.IncidentId];
@@ -250,7 +313,7 @@ public static class SearchEndpoints
                 ? "Includes AI-proposed unverified graph edges. Verify source PDF spans before engineering reliance."
                 : "Causal motif similarity uses human-VERIFIED edges only. Verify applicability to site-specific conditions.";
 
-            return Results.Ok(new SearchSimilarResponse(mode, notice, sw.ElapsedMilliseconds, embedderModel, results));
+            return Results.Ok(new SearchSimilarResponse(mode, notice, sw.ElapsedMilliseconds, embedderModel, results, embeddingSpaceWarning));
         }).RequireAuthorization("ViewerOrAbove");
     }
 
@@ -280,7 +343,7 @@ public static class SearchEndpoints
 
     private sealed record AnchorRow(string title, string? summary_text, string? industry_naics, string? embedding_model, string? emb_text);
     private sealed record RankRow(Guid id, double score);
-    private sealed record IncMetaRow(Guid id, string title, string? industry_naics, string verification_status, string? source_agency);
+    private sealed record IncMetaRow(Guid id, string title, string? industry_naics, string verification_status, string? source_agency, string? embedding_model);
     private sealed record MotifEdgeRow(
         Guid incident_id, Guid claim_id, Guid src_entity_id, string src_name, string relation_type,
         Guid dst_entity_id, string dst_name, double edge_weight, Guid document_version_id, int? page_no, string? quote_verbatim);
